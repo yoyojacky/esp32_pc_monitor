@@ -1,0 +1,194 @@
+#include <Arduino.h>
+#include <esp_now.h>
+#include <WiFi.h>
+#include <Wire.h>
+#include <Adafruit_GFX.h>
+#include <Adafruit_SSD1306.h>
+#include <ArduinoJson.h>
+
+// OLED配置
+#define SCREEN_WIDTH 128
+#define SCREEN_HEIGHT 64
+#define OLED_RESET -1
+#define SCREEN_ADDRESS 0x3C  // 常见地址，也可能是0x3D
+#define LED_PIN 2  //
+
+Adafruit_SSD1306 display(SCREEN_WIDTH, SCREEN_HEIGHT, &Wire, OLED_RESET);
+
+// 数据结构
+struct SystemData {
+    float cpu_usage;
+    float cpu_freq;
+    int memory_percent;
+    float memory_used;
+    float memory_total;
+    int disk_percent;
+    float temperature;
+    float net_sent;
+    float net_recv;
+    char timestamp[10];
+    int uptime_days;
+    int uptime_hours;
+    int uptime_minutes;
+    bool valid = false;
+};
+
+SystemData currentData;
+unsigned long lastDataTime = 0;
+const unsigned long DATA_TIMEOUT = 10000; // 10秒无数据视为离线
+
+// 接收回调
+void OnDataRecv(const esp_now_recv_info_t *recv_info, const uint8_t *incomingData, int len) {
+  // 收到数据时快速闪烁LED
+    digitalWrite(LED_PIN, HIGH);
+    delay(50);
+    digitalWrite(LED_PIN, LOW);
+
+    // 打印调试信息 
+    Serial.print("Received ");
+    Serial.print(len);
+    Serial.print(" bytes: ");
+    Serial.write(incomingData, len);
+    Serial.println();
+    // 解析JSON
+    JsonDocument doc;
+    DeserializationError error = deserializeJson(doc, incomingData, len);
+    
+    if (error) {
+        Serial.print("JSON parse failed: ");
+        Serial.println(error.c_str());
+        return;
+    }
+    
+    currentData.cpu_usage = doc["cpu"]["usage"] | 0;
+    currentData.cpu_freq = doc["cpu"]["freq"] | 0;
+    currentData.memory_percent = doc["memory"]["percent"] | 0;
+    currentData.memory_used = doc["memory"]["used"] | 0;
+    currentData.memory_total = doc["memory"]["total"] | 0;
+    currentData.disk_percent = doc["disk"]["percent"] | 0;
+    currentData.temperature = doc["temperature"] | 0;
+    currentData.net_sent = doc["network"]["sent"] | 0;
+    currentData.net_recv = doc["network"]["recv"] | 0;
+    
+    const char* ts = doc["timestamp"] | "00:00:00";
+    strncpy(currentData.timestamp, ts, 9);
+    currentData.timestamp[9] = '\0';
+    
+    currentData.uptime_days = doc["uptime"]["days"] | 0;
+    currentData.uptime_hours = doc["uptime"]["hours"] | 0;
+    currentData.uptime_minutes = doc["uptime"]["minutes"] | 0;
+    
+    currentData.valid = true;
+    lastDataTime = millis();
+}
+
+void drawProgressBar(int x, int y, int width, int height, int percent, uint16_t color) {
+    display.drawRect(x, y, width, height, SSD1306_WHITE);
+    int fillWidth = (width - 2) * percent / 100;
+    display.fillRect(x + 1, y + 1, fillWidth, height - 2, SSD1306_WHITE);
+}
+
+void displayData() {
+    display.clearDisplay();
+    display.setTextSize(1);
+    display.setTextColor(SSD1306_WHITE);
+    
+    if (!currentData.valid || (millis() - lastDataTime > DATA_TIMEOUT)) {
+        display.setCursor(20, 28);
+        display.print("Waiting for data...");
+        display.display();
+        return;
+    }
+    
+    // 第一行：标题 + 时间
+    display.setCursor(0, 0);
+    display.print("RPI ");
+    display.print(currentData.timestamp);
+    display.print(" ");
+    display.print(currentData.uptime_days);
+    display.print("d");
+    
+    // CPU 使用率 + 频率
+    display.setCursor(0, 10);
+    display.print("CPU:");
+    display.print(currentData.cpu_usage, 0);
+    display.print("% ");
+    display.print(currentData.cpu_freq / 1000, 1);
+    display.print("GHz");
+    drawProgressBar(0, 19, 60, 6, (int)currentData.cpu_usage, SSD1306_WHITE);
+    
+    // 温度
+    display.setCursor(80, 10);
+    display.print("T:");
+    display.print(currentData.temperature, 1);
+    display.print("C");
+    
+    // 内存
+    display.setCursor(0, 28);
+    display.print("MEM:");
+    display.print(currentData.memory_used, 1);
+    display.print("/");
+    display.print(currentData.memory_total, 0);
+    display.print("G");
+    drawProgressBar(0, 37, 60, 6, currentData.memory_percent, SSD1306_WHITE);
+    
+    // 磁盘
+    display.setCursor(0, 46);
+    display.print("DSK:");
+    display.print(currentData.disk_percent);
+    display.print("%");
+    drawProgressBar(0, 55, 60, 6, currentData.disk_percent, SSD1306_WHITE);
+    
+    // 网络流量
+    display.setCursor(80, 28);
+    display.print("NET:");
+    display.setCursor(80, 37);
+    display.print("S:");
+    display.print(currentData.net_sent, 0);
+    display.print("M");
+    display.setCursor(80, 46);
+    display.print("R:");
+    display.print(currentData.net_recv, 0);
+    display.print("M");
+    
+    display.display();
+}
+
+void setup() {
+    Serial.begin(115200);
+    
+    // 初始化OLED
+    if(!display.begin(SSD1306_SWITCHCAPVCC, SCREEN_ADDRESS)) {
+        Serial.println(F("SSD1306 allocation failed"));
+        for(;;);
+    }
+    display.clearDisplay();
+    display.setTextSize(1);
+    display.setTextColor(SSD1306_WHITE);
+    display.setCursor(20, 28);
+    display.print("Initializing...");
+    display.display();
+    
+    // 初始化WiFi和ESP-NOW
+    WiFi.mode(WIFI_STA);
+    
+    if (esp_now_init() != ESP_OK) {
+        Serial.println("ESP-NOW init failed");
+        display.clearDisplay();
+        display.setCursor(10, 28);
+        display.print("ESP-NOW Failed!");
+        display.display();
+        return;
+    }
+    
+    esp_now_register_recv_cb(OnDataRecv);
+    
+    Serial.println("ESP32-B Ready: Display Receiver");
+    Serial.print("MAC: ");
+    Serial.println(WiFi.macAddress());
+}
+
+void loop() {
+    displayData();
+    delay(500);  // 刷新率2Hz
+}
