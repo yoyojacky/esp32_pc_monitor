@@ -1,0 +1,2 @@
+# esp32_pc_monitor
+树莓派通过ESP32走ESPNOW协议给另一个接着OLED屏幕的ESP32显示当前系统的状态信息
